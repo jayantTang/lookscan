@@ -61,15 +61,16 @@ class GestureDetector:
     ]
 
     FINGER_TIP_IDS = [4, 8, 12, 16, 20]
-    # (joint_before, joint_at, fingertip) for angle check at each finger
-    FINGER_ANGLES = [
-        (2,  3,  4),   # thumb:  MCP → IP → tip
-        (5,  6,  8),   # index:  MCP → PIP → tip
-        (9,  10, 12),  # middle: MCP → PIP → tip
-        (13, 14, 16),  # ring:   MCP → PIP → tip
-        (17, 18, 20),  # pinky:  MCP → PIP → tip
+    # (mcp, pip, dip, tip, is_thumb) — multi-criteria finger extension check
+    FINGER_CONFIGS = [
+        (2,  3,  3,  4,  True),   # thumb:  MCP→IP→tip (no DIP)
+        (5,  6,  7,  8,  False),  # index:  MCP→PIP→DIP→tip
+        (9,  10, 11, 12, False),  # middle: MCP→PIP→DIP→tip
+        (13, 14, 15, 16, False),  # ring:   MCP→PIP→DIP→tip
+        (17, 18, 19, 20, False),  # pinky:  MCP→PIP→DIP→tip
     ]
-    EXTENDED_ANGLE = 145  # degrees — finger is "straight" if angle > this
+    ANGLE_THRESHOLD = 150  # degrees — must exceed this at PIP/IP
+    DISTANCE_RATIO = 1.03  # tip must be >3% farther from wrist than PIP
 
     def __init__(self):
         self.fps_history = deque(maxlen=30)
@@ -150,12 +151,28 @@ class GestureDetector:
         return result
 
     def _count_fingers(self, points):
+        wrist = points[0]
         count = 0
-        for mcp_idx, joint_idx, tip_idx in self.FINGER_ANGLES:
-            angle = self._joint_angle(
-                points[mcp_idx], points[joint_idx], points[tip_idx])
-            if angle > self.EXTENDED_ANGLE:
-                count += 1
+        for mcp, pip, dip, tip, is_thumb in self.FINGER_CONFIGS:
+            pip_angle = self._joint_angle(
+                points[mcp], points[pip], points[tip])
+            if pip_angle < self.ANGLE_THRESHOLD:
+                continue
+
+            if not is_thumb:
+                dip_angle = self._joint_angle(
+                    points[pip], points[dip], points[tip])
+                if dip_angle < self.ANGLE_THRESHOLD:
+                    continue
+
+            d_tip = np.hypot(
+                points[tip][0] - wrist[0], points[tip][1] - wrist[1])
+            d_pip = np.hypot(
+                points[pip][0] - wrist[0], points[pip][1] - wrist[1])
+            if d_pip > 0 and d_tip / d_pip < self.DISTANCE_RATIO:
+                continue
+
+            count += 1
         return count
 
     @staticmethod
