@@ -1,10 +1,11 @@
 """
 Face Feature Detection Module (Google MediaPipe Face Landmarker)
 478 face landmarks with contour rendering and iris-based gaze estimation.
-Two long yellow cones converge at the gaze intersection point.
+Two long yellow cones converge at the gaze focus point.
 """
 import cv2
 import numpy as np
+from collections import deque
 import os
 import urllib.request
 import ssl
@@ -30,6 +31,8 @@ GAZE_CONFIG = {
               'bottom': 374, 'iris': 473},
 }
 EAR_THRESHOLD = 0.18
+SMOOTH_WINDOW = 5   # frames of convergence history per face
+SMOOTH_ALPHA = 0.25  # per-frame EMA weight for gaze direction
 
 
 def _ensure_model():
@@ -46,7 +49,7 @@ def _ensure_model():
 
 
 class FaceDetector:
-    """Real-time face landmark detector with iris-based gaze estimation."""
+    """Real-time face landmark detector with smoothed iris-based gaze."""
 
     def __init__(self):
         _ensure_model()
@@ -72,6 +75,11 @@ class FaceDetector:
             'right_eyebrow': flc.FACE_LANDMARKS_RIGHT_EYEBROW,
             'lips': flc.FACE_LANDMARKS_LIPS,
         }
+
+        # per-face smoothed gaze direction & convergence
+        self._smooth_dir_l = {}   # key: face_idx, val: (dx, dy)
+        self._smooth_dir_r = {}
+        self._conv_history = {}   # key: face_idx, val: deque of (x, y)
 
     # ---- public API ----
 
@@ -99,10 +107,10 @@ class FaceDetector:
         self._draw_faces(frame, info['faces'])
         return info
 
-    # ---- gaze helpers ----
+    # ---- eye state ----
 
     def _eye_state(self, pts, side):
-        """Return (origin, dir_normed) or None if eye is closed."""
+        """Return (origin, dir_normed) or None if eye closed."""
         cfg = GAZE_CONFIG[side]
         top = pts[cfg['top']]
         bottom = pts[cfg['bottom']]
@@ -113,10 +121,11 @@ class FaceDetector:
         v = np.hypot(top[0] - bottom[0], top[1] - bottom[1])
         h = np.hypot(ca[0] - cb[0], ca[1] - cb[1])
         if h == 0 or v / h < EAR_THRESHOLD:
-            return None  # closed
+            return None
 
         cx = (ca[0] + cb[0]) // 2
         cy = (ca[1] + cb[1]) // 2
+
         dx = iris[0] - cx
         dy = iris[1] - cy
         n = np.hypot(dx, dy)
@@ -125,43 +134,60 @@ class FaceDetector:
 
         return ((cx, cy), (dx / n, dy / n))
 
-    @staticmethod
-    def _converge(origin_l, dir_l, origin_r, dir_r):
-        """Intersect two gaze lines; fall back to parallel projection."""
-        x1, y1 = origin_l
-        x2, y2 = origin_r
-        dx1, dy1 = dir_l
-        dx2, dy2 = dir_r
+    # ---- smoothed gaze projection ----
 
-        det = dx1 * dy2 - dy1 * dx2
-        eye_sep = np.hypot(x2 - x1, y2 - y1)
-        proj_len = eye_sep * 5 + 80
+    def _smoothed_gaze(self, face_idx, origin_l, dir_l, origin_r, dir_r):
+        """Return stable convergence point for this face."""
+        # EMA-smoothed eye directions
+        for eye_side, raw_dir, key in [
+            ('l', dir_l, self._smooth_dir_l),
+            ('r', dir_r, self._smooth_dir_r),
+        ]:
+            if raw_dir is None:
+                continue
+            prev = key.get(face_idx)
+            if prev is None:
+                key[face_idx] = raw_dir
+            else:
+                sx = prev[0] * (1 - SMOOTH_ALPHA) + raw_dir[0] * SMOOTH_ALPHA
+                sy = prev[1] * (1 - SMOOTH_ALPHA) + raw_dir[1] * SMOOTH_ALPHA
+                sn = np.hypot(sx, sy)
+                if sn > 0:
+                    key[face_idx] = (sx / sn, sy / sn)
+                else:
+                    key[face_idx] = raw_dir
 
-        def _project():
-            mx = (x1 + x2) / 2
-            my = (y1 + y2) / 2
-            avg_dx = (dx1 + dx2) / 2
-            avg_dy = (dy1 + dy2) / 2
-            return (int(mx + avg_dx * proj_len),
-                    int(my + avg_dy * proj_len))
+        sdl = self._smooth_dir_l.get(face_idx, dir_l)
+        sdr = self._smooth_dir_r.get(face_idx, dir_r)
 
-        if abs(det) < 0.01:
-            return _project()
+        # convergence = midpoint + average_smoothed_dir * projection_distance
+        mid_x = (origin_l[0] + origin_r[0]) // 2
+        mid_y = (origin_l[1] + origin_r[1]) // 2
 
-        t1 = ((x2 - x1) * dy2 - (y2 - y1) * dx2) / det
-        t2 = (dx1 * (y2 - y1) - dy1 * (x2 - x1)) / det
+        avg_dx = sdl[0] + sdr[0]
+        avg_dy = sdl[1] + sdr[1]
+        avg_n = np.hypot(avg_dx, avg_dy)
+        if avg_n > 0:
+            avg_dx /= avg_n
+            avg_dy /= avg_n
 
-        if t1 < eye_sep * 0.3 or t2 < eye_sep * 0.3:
-            return _project()
+        eye_sep = np.hypot(origin_r[0] - origin_l[0],
+                           origin_r[1] - origin_l[1])
+        proj_len = eye_sep * 6 + 120
 
-        ix = x1 + t1 * dx1
-        iy = y1 + t1 * dy1
-        cur_dist = np.hypot(ix - x1, iy - y1)
-        if cur_dist > proj_len * 1.5:
-            return (int(x1 + dx1 * proj_len),
-                    int(y1 + dy1 * proj_len))
+        converge = (int(mid_x + avg_dx * proj_len),
+                    int(mid_y + avg_dy * proj_len))
 
-        return (int(ix), int(iy))
+        # windowed smoothing of convergence point
+        if face_idx not in self._conv_history:
+            self._conv_history[face_idx] = deque(maxlen=SMOOTH_WINDOW)
+        history = self._conv_history[face_idx]
+        history.append(converge)
+
+        total_x = sum(p[0] for p in history)
+        total_y = sum(p[1] for p in history)
+        n_pts = len(history)
+        return (total_x // n_pts, total_y // n_pts)
 
     # ---- drawing ----
 
@@ -169,6 +195,7 @@ class FaceDetector:
         for face in faces:
             pts = face['landmarks']
             cx, cy = face['center']
+            fidx = face['idx']
 
             for contours in self._contours.values():
                 for conn in contours:
@@ -180,20 +207,24 @@ class FaceDetector:
             right = self._eye_state(pts, 'right')
 
             if left and right:
-                converge = self._converge(
-                    left[0], left[1], right[0], right[1])
-                self._draw_one_cone(frame, left[0], converge)
-                self._draw_one_cone(frame, right[0], converge)
+                origin_l, dir_l = left
+                origin_r, dir_r = right
+                converge = self._smoothed_gaze(
+                    fidx, origin_l, dir_l, origin_r, dir_r)
+                self._draw_one_cone(frame, origin_l, converge)
+                self._draw_one_cone(frame, origin_r, converge)
                 cv2.circle(frame, converge, 4, (0, 255, 255), -1,
                            cv2.LINE_AA)
             elif left:
-                p = (int(left[0][0] + left[1][0] * 100),
-                     int(left[0][1] + left[1][1] * 100))
-                self._draw_one_cone(frame, left[0], p)
+                origin_l, dir_l = left
+                p = (int(origin_l[0] + dir_l[0] * 100),
+                     int(origin_l[1] + dir_l[1] * 100))
+                self._draw_one_cone(frame, origin_l, p)
             elif right:
-                p = (int(right[0][0] + right[1][0] * 100),
-                     int(right[0][1] + right[1][1] * 100))
-                self._draw_one_cone(frame, right[0], p)
+                origin_r, dir_r = right
+                p = (int(origin_r[0] + dir_r[0] * 100),
+                     int(origin_r[1] + dir_r[1] * 100))
+                self._draw_one_cone(frame, origin_r, p)
 
             cv2.putText(frame, f"Face {face['idx'] + 1}",
                         (cx - 30, max(10, cy - 20)),
@@ -210,9 +241,9 @@ class FaceDetector:
             return
 
         nx, ny = dx / dist, dy / dist
-        px, py = -ny, nx  # perpendicular
+        px, py = -ny, nx
 
-        w = 7  # half-width at eye
+        w = 7
         p1 = (int(ox + px * w), int(oy + py * w))
         p2 = (int(ox - px * w), int(oy - py * w))
 
