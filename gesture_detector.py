@@ -61,7 +61,15 @@ class GestureDetector:
     ]
 
     FINGER_TIP_IDS = [4, 8, 12, 16, 20]
-    FINGER_PIP_IDS = [2, 6, 10, 14, 18]
+    # (joint_before, joint_at, fingertip) for angle check at each finger
+    FINGER_ANGLES = [
+        (2,  3,  4),   # thumb:  MCP → IP → tip
+        (5,  6,  8),   # index:  MCP → PIP → tip
+        (9,  10, 12),  # middle: MCP → PIP → tip
+        (13, 14, 16),  # ring:   MCP → PIP → tip
+        (17, 18, 20),  # pinky:  MCP → PIP → tip
+    ]
+    EXTENDED_ANGLE = 145  # degrees — finger is "straight" if angle > this
 
     def __init__(self):
         self.fps_history = deque(maxlen=30)
@@ -73,7 +81,7 @@ class GestureDetector:
         base_opts = python.BaseOptions(model_asset_path=MODEL_CACHE)
         opts = vision.HandLandmarkerOptions(
             base_options=base_opts,
-            num_hands=2,
+            num_hands=6,
             min_hand_detection_confidence=0.5,
             min_tracking_confidence=0.5,
             running_mode=RunningMode.VIDEO,
@@ -142,16 +150,25 @@ class GestureDetector:
         return result
 
     def _count_fingers(self, points):
-        wrist = points[0]
         count = 0
-        for tip_idx, pip_idx in zip(self.FINGER_TIP_IDS, self.FINGER_PIP_IDS):
-            d_tip = np.hypot(points[tip_idx][0] - wrist[0],
-                             points[tip_idx][1] - wrist[1])
-            d_pip = np.hypot(points[pip_idx][0] - wrist[0],
-                             points[pip_idx][1] - wrist[1])
-            if d_tip > d_pip:
+        for mcp_idx, joint_idx, tip_idx in self.FINGER_ANGLES:
+            angle = self._joint_angle(
+                points[mcp_idx], points[joint_idx], points[tip_idx])
+            if angle > self.EXTENDED_ANGLE:
                 count += 1
         return count
+
+    @staticmethod
+    def _joint_angle(a, b, c):
+        """Angle at point b (between vectors ba and bc) in degrees."""
+        ba = np.array([a[0] - b[0], a[1] - b[1]], dtype=np.float64)
+        bc = np.array([c[0] - b[0], c[1] - b[1]], dtype=np.float64)
+        na, nc = np.linalg.norm(ba), np.linalg.norm(bc)
+        if na == 0 or nc == 0:
+            return 180
+        cos_val = np.dot(ba, bc) / (na * nc)
+        cos_val = np.clip(cos_val, -1.0, 1.0)
+        return np.degrees(np.arccos(cos_val))
 
     def _draw_all_hands(self, frame, hands):
         for hd in hands:
