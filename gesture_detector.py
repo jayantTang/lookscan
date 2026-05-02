@@ -252,7 +252,7 @@ class GestureDetector:
             ((0, 255, 0), "Hand"),
             ((0, 255, 100), "Tips"),
             ((0, 220, 220), "Center"),
-            ((200, 200, 200), "Method: MediaPipe"),
+            ((255, 180, 50), "Face"),
         ]
         for i, (color, label) in enumerate(items):
             off = i * 70
