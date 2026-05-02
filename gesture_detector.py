@@ -85,7 +85,7 @@ class GestureDetector:
             num_hands=6,
             min_hand_detection_confidence=0.5,
             min_tracking_confidence=0.5,
-            running_mode=RunningMode.VIDEO,
+            running_mode=RunningMode.IMAGE,
         )
         self._detector = vision.HandLandmarker.create_from_options(opts)
 
@@ -110,7 +110,7 @@ class GestureDetector:
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
         timestamp = int(time.time() * 1000)
-        mp_result = self._detector.detect_for_video(mp_image, timestamp)
+        mp_result = self._detector.detect(mp_image)
 
         if not mp_result.hand_landmarks:
             return result

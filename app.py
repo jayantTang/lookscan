@@ -55,12 +55,14 @@ def capture_loop():
             continue
         frame = cv2.flip(frame, 1)
         try:
-            frame, _ = detector.process(frame)
+            processed, _ = detector.process(frame)
         except Exception as e:
             print(f"[WARN] Frame error: {e}")
+            with frame_lock:
+                latest_frame = frame
             continue
         with frame_lock:
-            latest_frame = frame
+            latest_frame = processed
         elapsed = time.time() - t0
         sleep_time = frame_time - elapsed
         if sleep_time > 0:
