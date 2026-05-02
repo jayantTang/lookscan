@@ -40,7 +40,7 @@ def init_camera():
     w = int(camera.get(cv2.CAP_PROP_FRAME_WIDTH))
     h = int(camera.get(cv2.CAP_PROP_FRAME_HEIGHT))
     print(f"[INFO] Camera ready: {w}x{h}")
-    print("[INFO] GestureDetector ready (skin-color + shape filter + circle method)")
+    print("[INFO] GestureDetector ready (MediaPipe Hands + landmark finger counting)")
 
 # --- Capture Loop (rate-limited to 30fps) ---
 
@@ -129,16 +129,7 @@ if __name__ == '__main__':
 
     threading.Thread(target=capture_loop, daemon=True).start()
 
-    PORT = 5000
-    for try_port in [3000, 5000, 5001, 9000, 5200]:
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        try:
-            s.bind(('0.0.0.0', try_port))
-            s.close()
-            PORT = try_port
-            break
-        except OSError:
-            s.close()
+    PORT = 9000
 
     print()
     print("=" * 54)
@@ -147,7 +138,7 @@ if __name__ == '__main__':
     print(f"   Open:  http://127.0.0.1:{PORT}")
     print(f"   LAN:   http://<your-ip>:{PORT}")
     print()
-    print("   Method: OpenCV skin + shape filter + circle method")
+    print("   Method: Google MediaPipe Hands (landmark detection)")
     print("   Gestures: Fist / Point / Peace / Three / Four / Palm")
     print("   Stop:  Ctrl+C")
     print("=" * 54)

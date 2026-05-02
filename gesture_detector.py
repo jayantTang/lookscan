@@ -1,17 +1,46 @@
 """
-Hand Gesture Detection Module (Pure OpenCV)
-Skin color detection + contour shape filtering + circle intersection method.
-Industry-standard, no models, robust to false positives.
+Hand Gesture Detection Module (Google MediaPipe Hands — Tasks API)
+Industry standard: palm detection + hand landmark model.
+Robust to lighting, skin tone, background. No manual thresholds.
 """
-
 import cv2
 import numpy as np
 from collections import deque
 import time
+import os
+import urllib.request
+import ssl
+
+import mediapipe as mp
+from mediapipe.tasks import python
+from mediapipe.tasks.python import vision
+from mediapipe.tasks.python.vision import RunningMode
+
+MODEL_URL = (
+    "https://storage.googleapis.com/mediapipe-models/"
+    "hand_landmarker/hand_landmarker/float16/latest/"
+    "hand_landmarker.task"
+)
+MODEL_CACHE = os.path.join(
+    os.path.expanduser("~"), ".cache", "lookscan", "hand_landmarker.task"
+)
+
+
+def _ensure_model():
+    if os.path.exists(MODEL_CACHE):
+        return
+    os.makedirs(os.path.dirname(MODEL_CACHE), exist_ok=True)
+    print(f"[INFO] Downloading MediaPipe hand model ...")
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPSHandler(
+            context=ssl._create_unverified_context()))
+    with opener.open(MODEL_URL) as resp, open(MODEL_CACHE, 'wb') as f:
+        f.write(resp.read())
+    print(f"[INFO] Model cached at {MODEL_CACHE}")
 
 
 class GestureDetector:
-    """Real-time hand gesture detector with shape-based false-positive filtering."""
+    """Real-time hand gesture detector using MediaPipe Hands landmarks."""
 
     GESTURES = {
         0: "Fist",
@@ -22,10 +51,34 @@ class GestureDetector:
         5: "Open Palm",
     }
 
+    HAND_CONNECTIONS = [
+        (0, 1), (1, 2), (2, 3), (3, 4),
+        (5, 6), (6, 7), (7, 8),
+        (9, 10), (10, 11), (11, 12),
+        (13, 14), (14, 15), (15, 16),
+        (17, 18), (18, 19), (19, 20),
+        (0, 5), (0, 17), (5, 9), (9, 13), (13, 17),
+    ]
+
+    FINGER_TIP_IDS = [4, 8, 12, 16, 20]
+    FINGER_PIP_IDS = [2, 6, 10, 14, 18]
+
     def __init__(self):
         self.fps_history = deque(maxlen=30)
         self._prev_time = time.time()
         self._gesture_history = deque(maxlen=5)
+
+        _ensure_model()
+
+        base_opts = python.BaseOptions(model_asset_path=MODEL_CACHE)
+        opts = vision.HandLandmarkerOptions(
+            base_options=base_opts,
+            num_hands=2,
+            min_hand_detection_confidence=0.5,
+            min_tracking_confidence=0.5,
+            running_mode=RunningMode.VIDEO,
+        )
+        self._detector = vision.HandLandmarker.create_from_options(opts)
 
     def process(self, frame):
         current_time = time.time()
@@ -41,215 +94,93 @@ class GestureDetector:
         self._draw_overlay(result_frame, info)
         return result_frame, info
 
-    def _skin_mask(self, frame):
-        """Create binary skin mask with tight thresholds to reduce false positives."""
-        ycrcb = cv2.cvtColor(frame, cv2.COLOR_BGR2YCrCb)
-        lower_ycb = np.array([0, 135, 85], dtype=np.uint8)
-        upper_ycb = np.array([255, 170, 125], dtype=np.uint8)
-        mask = cv2.inRange(ycrcb, lower_ycb, upper_ycb)
-
-        kernel = np.ones((3, 3), np.uint8)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel, iterations=1)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=1)
-        mask = cv2.GaussianBlur(mask, (3, 3), 0)
-        _, mask = cv2.threshold(mask, 30, 255, cv2.THRESH_BINARY)
-        return mask
-
-    def _is_hand_like(self, contour, area):
-        """Shape-based filtering to reject non-hand contours."""
-        if area < 5000:
-            return False
-
-        # Bounding rectangle aspect ratio
-        x, y, bw, bh = cv2.boundingRect(contour)
-        aspect = bw / max(bh, 1)
-        if aspect < 0.3 or aspect > 3.0:
-            return False
-
-        # Solidity: area / convex hull area
-        try:
-            hull = cv2.convexHull(contour)
-            hull_area = cv2.contourArea(hull)
-            if hull_area < 1:
-                return False
-            solidity = area / hull_area
-            if solidity < 0.35 or solidity > 0.92:
-                return False
-        except cv2.error:
-            return False
-
-        # Extent: area / bounding rect area
-        rect_area = bw * bh
-        if rect_area < 1:
-            return False
-        extent = area / rect_area
-        if extent < 0.2 or extent > 0.85:
-            return False
-
-        # Contour perimeter check (hand has significant perimeter vs area)
-        try:
-            perimeter = cv2.arcLength(contour, True)
-            circularity = 4 * np.pi * area / max(perimeter * perimeter, 1)
-            if circularity > 0.85:
-                return False  # Too circular (likely not a hand)
-        except cv2.error:
-            pass
-
-        return True
-
     def _detect_hand(self, frame):
         h, w = frame.shape[:2]
         result = {'hands': []}
 
-        skin = self._skin_mask(frame)
-        contours, _ = cv2.findContours(skin, cv2.RETR_EXTERNAL,
-                                       cv2.CHAIN_APPROX_SIMPLE)
-        if not contours:
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+        timestamp = int(time.time() * 1000)
+        mp_result = self._detector.detect_for_video(mp_image, timestamp)
+
+        if not mp_result.hand_landmarks:
             return result
 
-        hand_contour = max(contours, key=cv2.contourArea)
-        area = cv2.contourArea(hand_contour)
+        for idx, hand_landmarks in enumerate(mp_result.hand_landmarks):
+            points = []
+            for lm in hand_landmarks:
+                points.append((int(lm.x * w), int(lm.y * h)))
 
-        if not self._is_hand_like(hand_contour, area):
-            return result
+            fx = (points[5][0] + points[17][0]) // 2
+            fy = points[0][1]
+            palm = (fx, fy)
 
-        # Convex hull
-        try:
-            hull = cv2.convexHull(hand_contour)
-            hull_approx = cv2.approxPolyDP(hull, 3, True)
-        except cv2.error:
-            hull_approx = np.array([hand_contour[0]])
+            finger_count = self._count_fingers(points)
 
-        # Palm center
-        try:
-            M = cv2.moments(hand_contour)
-            if M['m00'] == 0:
-                return result
-            cx = int(M['m10'] / M['m00'])
-            cy = int(M['m01'] / M['m00'])
-        except (cv2.error, ZeroDivisionError):
-            return result
+            gesture = self.GESTURES.get(
+                finger_count, f"{finger_count} Fingers")
 
-        # Convexity defects
-        defect_pts = []
-        valid_defect_count = 0
-        try:
-            hull_idx = cv2.convexHull(hand_contour, returnPoints=False)
-            if hull_idx is not None and len(hull_idx) >= 3:
-                hull_idx = np.sort(hull_idx, axis=0)
-                defects = cv2.convexityDefects(hand_contour, hull_idx)
-                if defects is not None:
-                    for i in range(defects.shape[0]):
-                        s, e, f, d_val = defects[i, 0]
-                        sp = tuple(hand_contour[s][0])
-                        ep = tuple(hand_contour[e][0])
-                        fp = tuple(hand_contour[f][0])
-                        a = np.hypot(sp[0] - fp[0], sp[1] - fp[1])
-                        b = np.hypot(ep[0] - fp[0], ep[1] - fp[1])
-                        c = np.hypot(sp[0] - ep[0], sp[1] - ep[1])
-                        if c > 0 and a > 0 and b > 0:
-                            cos_a = np.clip((a * a + b * b - c * c) / (2 * a * b),
-                                            -1.0, 1.0)
-                            angle = np.degrees(np.arccos(cos_a))
-                            if angle < 85 and d_val / 256 > 30:
-                                valid_defect_count += 1
-                                defect_pts.append(fp)
-        except cv2.error:
-            pass
+            finger_tips = [points[i] for i in self.FINGER_TIP_IDS]
 
-        # Circle intersection finger count
-        finger_count = self._circle_intersection_count(hand_contour, cx, cy)
-        if finger_count == 0 and valid_defect_count > 0:
-            finger_count = valid_defect_count + 1
-        finger_count = max(0, min(5, finger_count))
+            result['hands'].append({
+                'label': 'Hand',
+                'gesture': gesture,
+                'finger_count': finger_count,
+                'palm': palm,
+                'landmarks': points,
+                'finger_tips': finger_tips,
+            })
 
-        # Finger tips from hull
-        finger_tips = []
-        try:
-            min_y = cy - int(np.sqrt(area) * 0.3)
-            for hp in hull_approx:
-                px, py = hp[0]
-                if py < min_y:
-                    d = np.hypot(px - cx, py - cy)
-                    if d > np.sqrt(area) * 0.45:
-                        finger_tips.append((px, py))
-        except (cv2.error, IndexError):
-            pass
+        if result['hands']:
+            primary = result['hands'][0]
+            self._gesture_history.append(primary['gesture'])
+            primary['gesture'] = max(
+                set(self._gesture_history),
+                key=self._gesture_history.count)
 
-        gesture = self.GESTURES.get(finger_count, f"{finger_count} Fingers")
-        self._gesture_history.append(gesture)
-        smoothed = max(set(self._gesture_history),
-                       key=self._gesture_history.count)
+        self._draw_all_hands(frame, result['hands'])
+        return result
 
-        result['hands'].append({
-            'label': 'Hand',
-            'gesture': smoothed,
-            'finger_count': finger_count,
-            'palm': (cx, cy),
-        })
+    def _count_fingers(self, points):
+        wrist = points[0]
+        count = 0
+        for tip_idx, pip_idx in zip(self.FINGER_TIP_IDS, self.FINGER_PIP_IDS):
+            d_tip = np.hypot(points[tip_idx][0] - wrist[0],
+                             points[tip_idx][1] - wrist[1])
+            d_pip = np.hypot(points[pip_idx][0] - wrist[0],
+                             points[pip_idx][1] - wrist[1])
+            if d_tip > d_pip:
+                count += 1
+        return count
 
-        # --- Drawing ---
-        cv2.drawContours(frame, [hand_contour], -1, (0, 200, 0), 2,
-                         cv2.LINE_AA)
-        cv2.drawContours(frame, [hull_approx], -1, (255, 80, 0), 2,
-                         cv2.LINE_AA)
-        cv2.circle(frame, (cx, cy), 9, (0, 220, 220), -1, cv2.LINE_AA)
-        cv2.circle(frame, (cx, cy), 11, (255, 255, 255), 2, cv2.LINE_AA)
+    def _draw_all_hands(self, frame, hands):
+        for hd in hands:
+            self._draw_hand(frame, hd)
 
-        max_dist = 0
-        for pt in hand_contour:
-            d = np.hypot(pt[0][0] - cx, pt[0][1] - cy)
-            max_dist = max(max_dist, d)
-        ref_radius = int(max_dist * 0.65)
-        cv2.circle(frame, (cx, cy), ref_radius, (200, 200, 200), 1,
-                   cv2.LINE_AA)
+    def _draw_hand(self, frame, hd):
+        for pt in hd['landmarks']:
+            cv2.circle(frame, pt, 2, (0, 200, 0), -1)
 
-        for dp in defect_pts:
-            cv2.circle(frame, dp, 7, (0, 140, 255), -1, cv2.LINE_AA)
-            cv2.circle(frame, dp, 8, (255, 255, 255), 1, cv2.LINE_AA)
-        for ft in finger_tips:
-            cv2.circle(frame, ft, 8, (0, 255, 0), -1, cv2.LINE_AA)
-            cv2.circle(frame, ft, 10, (255, 255, 255), 2, cv2.LINE_AA)
+        for i, j in self.HAND_CONNECTIONS:
+            cv2.line(frame, hd['landmarks'][i], hd['landmarks'][j],
+                     (0, 220, 0), 2, cv2.LINE_AA)
+
+        for ft in hd['finger_tips']:
+            cv2.circle(frame, ft, 6, (0, 255, 100), -1, cv2.LINE_AA)
+
+        cx, cy = hd['palm']
+        cv2.circle(frame, (cx, cy), 7, (0, 220, 220), -1, cv2.LINE_AA)
 
         label_x = max(10, cx - 55)
-        label_y = max(30, cy - 55)
-        cv2.putText(frame, smoothed,
+        label_y = max(30, cy - 60)
+        cv2.putText(frame, hd['gesture'],
                     (label_x, label_y),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 255, 255), 2,
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.85, (0, 255, 255), 2,
                     cv2.LINE_AA)
-        cv2.putText(frame, f"{finger_count} finger(s)",
+        cv2.putText(frame, f"{hd['finger_count']} finger(s)",
                     (label_x, label_y + 24),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.45, (200, 200, 200), 1,
                     cv2.LINE_AA)
-
-        return result
-
-    def _circle_intersection_count(self, contour, cx, cy):
-        try:
-            max_dist = 0
-            for pt in contour:
-                d = np.hypot(pt[0][0] - cx, pt[0][1] - cy)
-                max_dist = max(max_dist, d)
-            if max_dist < 20:
-                return 0
-            radius = int(max_dist * 0.65)
-            transitions = 0
-            prev_state = None
-            for i in range(len(contour)):
-                pt = contour[i][0]
-                d = np.hypot(pt[0] - cx, pt[1] - cy)
-                state = 1 if d >= radius else 0
-                if prev_state is not None and prev_state != state:
-                    transitions += 1
-                prev_state = state
-            first_pt = contour[0][0]
-            first_d = np.hypot(first_pt[0] - cx, first_pt[1] - cy)
-            first_state = 1 if first_d >= radius else 0
-            if prev_state is not None and prev_state != first_state:
-                transitions += 1
-            return transitions // 2
-        except (cv2.error, IndexError):
-            return 0
 
     def _draw_overlay(self, frame, info):
         h, w = frame.shape[:2]
@@ -284,17 +215,17 @@ class GestureDetector:
         lx = w - 220
         ly = h - 18
         items = [
-            ((0, 255, 0), "Tips"),
-            ((0, 140, 255), "Valleys"),
-            ((255, 80, 0), "Hull"),
-            ((200, 200, 200), "Ref"),
+            ((0, 255, 0), "Hand"),
+            ((0, 255, 100), "Tips"),
+            ((0, 220, 220), "Center"),
+            ((200, 200, 200), "Method: MediaPipe"),
         ]
         for i, (color, label) in enumerate(items):
-            off = i * 58
+            off = i * 70
             cv2.circle(frame, (lx + off, ly), 5, color, -1, cv2.LINE_AA)
             cv2.putText(frame, label, (lx + off + 8, ly + 4),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.35, (190, 190, 200), 1,
                         cv2.LINE_AA)
 
     def release(self):
-        pass
+        self._detector.close()
