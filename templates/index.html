@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Hand Gesture Recognition</title>
+<style>
+  :root {
+    --bg: #0b0b14;
+    --card: #111122;
+    --border: #1e1e38;
+    --text: #c8c8d0;
+    --accent: #00d2ff;
+    --green: #00e676;
+    --orange: #ff9100;
+    --red: #ff3d3d;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto,
+                 'PingFang SC', 'Microsoft YaHei', sans-serif;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    min-height: 100vh;
+    flex-direction: column;
+    padding: 16px;
+  }
+  .app {
+    width: 100%;
+    max-width: 860px;
+  }
+  .header {
+    text-align: center;
+    padding: 14px 0 10px;
+  }
+  .header h1 {
+    font-size: 1.65rem;
+    font-weight: 700;
+    background: linear-gradient(135deg, #00d2ff 0%, #6c5ce7 100%);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+    background-clip: text;
+    letter-spacing: 0.04em;
+  }
+  .header .tagline {
+    font-size: 0.75rem;
+    color: #555;
+    margin-top: 2px;
+    letter-spacing: 0.06em;
+  }
+  .video-card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    overflow: hidden;
+    box-shadow:
+      0 0 80px rgba(0, 180, 255, 0.06),
+      0 0 40px rgba(0, 0, 0, 0.5);
+    position: relative;
+  }
+  .video-card .stream-wrapper {
+    position: relative;
+    line-height: 0;
+    background: #000;
+    min-height: 200px;
+  }
+  .video-card img {
+    display: block;
+    width: 100%;
+    height: auto;
+    image-rendering: auto;
+  }
+  .video-card .loading-overlay {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: #000;
+    z-index: 2;
+    pointer-events: none;
+  }
+  .video-card img.loaded ~ .loading-overlay {
+    display: none;
+  }
+  .loading-spinner {
+    width: 36px; height: 36px;
+    border: 3px solid #222;
+    border-top-color: var(--accent);
+    border-radius: 50%;
+    animation: spin 0.8s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  .info-bar {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 24px;
+    padding: 10px 20px;
+    border-top: 1px solid var(--border);
+    font-size: 0.73rem;
+    color: #666;
+    flex-wrap: wrap;
+  }
+  .info-bar .live-dot {
+    width: 10px; height: 10px;
+    border-radius: 50%;
+    background: var(--green);
+    box-shadow: 0 0 12px var(--green);
+    animation: blink 1.8s infinite;
+  }
+  @keyframes blink {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.15; }
+  }
+  .info-bar .item {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .gesture-guide {
+    display: flex;
+    gap: 10px;
+    flex-wrap: wrap;
+    justify-content: center;
+    margin-top: 14px;
+    padding: 0 8px;
+  }
+  .gesture-guide .chip {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 20px;
+    padding: 4px 14px;
+    font-size: 0.7rem;
+    color: #888;
+    letter-spacing: 0.04em;
+    transition: all 0.2s;
+    cursor: default;
+    white-space: nowrap;
+  }
+  .gesture-guide .chip:hover {
+    border-color: #444;
+    color: #bbb;
+  }
+  .footer {
+    margin-top: 14px;
+    font-size: 0.65rem;
+    color: #3a3a4a;
+    text-align: center;
+    padding-bottom: 16px;
+  }
+  .footer kbd {
+    background: #1a1a2e;
+    border: 1px solid #2a2a3e;
+    border-radius: 4px;
+    padding: 1px 6px;
+    font-family: inherit;
+    font-size: 0.65rem;
+  }
+
+  /* Error state */
+  .video-card .error-msg {
+    display: none;
+    position: absolute;
+    inset: 0;
+    background: #0a0a14;
+    color: #888;
+    font-size: 0.85rem;
+    align-items: center;
+    justify-content: center;
+    flex-direction: column;
+    gap: 8px;
+    z-index: 3;
+  }
+  .video-card .error-msg.visible {
+    display: flex;
+  }
+</style>
+</head>
+<body>
+
+<div class="app">
+  <div class="header">
+    <h1>✋ Hand Gesture Recognition</h1>
+    <div class="tagline">REAL-TIME DETECTION · OPENCV SKIN-COLOR + CONVEXITY ANALYSIS</div>
+  </div>
+
+  <div class="video-card">
+    <div class="stream-wrapper">
+      <img src="/video_feed" alt="Camera Feed"
+           id="stream"
+           onload="this.classList.add('loaded')"
+           onerror="showError()">
+      <div class="loading-overlay">
+        <div class="loading-spinner"></div>
+      </div>
+      <div class="error-msg" id="errorMsg">
+        <span>⚠️ 无法连接到视频流</span>
+        <span style="font-size:0.7rem;color:#555">
+          请确保摄像头可用，并检查系统权限设置
+        </span>
+      </div>
+    </div>
+    <div class="info-bar">
+      <div class="item"><span class="live-dot"></span> Live</div>
+      <div class="item" style="gap:3px">
+        <span class="legend-dot" style="background:#00e676"></span> 指尖
+      </div>
+      <div class="item" style="gap:3px">
+        <span class="legend-dot" style="background:#ff9100"></span> 指缝
+      </div>
+      <div class="item" style="gap:3px">
+        <span class="legend-dot" style="background:#ff6d00"></span> 凸包
+      </div>
+      <div class="item" style="gap:3px">
+        <span class="legend-dot" style="background:#ccc"></span> 参考圆
+      </div>
+    </div>
+  </div>
+
+  <div class="gesture-guide">
+    <span class="chip">Fist ✊</span>
+    <span class="chip">Point ☝️</span>
+    <span class="chip">Peace ✌️</span>
+    <span class="chip">Three 🤟</span>
+    <span class="chip">Four 🖖</span>
+    <span class="chip">Open Palm ✋</span>
+  </div>
+
+  <div class="footer">
+    将手置于摄像头前，保持光线充足 · 按 <kbd>Ctrl</kbd> + <kbd>C</kbd> 停止服务
+  </div>
+</div>
+
+<style>
+  .legend-dot {
+    width: 8px; height: 8px;
+    border-radius: 50%;
+    display: inline-block;
+    flex-shrink: 0;
+  }
+</style>
+
+<script>
+function showError() {
+  document.getElementById('errorMsg').classList.add('visible');
+}
+
+// Auto-reconnect if image fails after being loaded
+const stream = document.getElementById('stream');
+let wasLoaded = false;
+stream.addEventListener('load', () => { wasLoaded = true; });
+stream.addEventListener('error', () => {
+  if (wasLoaded) {
+    setTimeout(() => {
+      stream.src = '/video_feed?' + Date.now();
+    }, 1000);
+  }
+});
+</script>
+
+</body>
+</html>
