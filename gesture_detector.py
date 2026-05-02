@@ -246,13 +246,14 @@ class GestureDetector:
                         (w // 2 - tw // 2, h - 12),
                         cv2.FONT_HERSHEY_SIMPLEX,
                         0.55, (255, 255, 50), 2, cv2.LINE_AA)
-        lx = w - 220
+        lx = w - 250
         ly = h - 18
         items = [
             ((0, 255, 0), "Hand"),
             ((0, 255, 100), "Tips"),
             ((0, 220, 220), "Center"),
             ((255, 180, 50), "Face"),
+            ((0, 255, 255), "Gaze"),
         ]
         for i, (color, label) in enumerate(items):
             off = i * 70
